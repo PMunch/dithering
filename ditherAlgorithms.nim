@@ -1,10 +1,39 @@
-import std/[sequtils, math, strutils, os, random, algorithm, monotimes]
+import std/[sequtils, math, strutils, os, random, algorithm, monotimes, stats]
 import hilbert, app_pattern
 import nimPNG
 
 type
   Algorithm* = enum
-    none, thr, od, fs, fsps, fss, jjn, atk, ri, app, appg, oapp, oappg, appi, appip, bn, bn_edge, bns, bnp, bnp2, wn, by1, by2, by3, by4, ad1, ad2, ad3, ad4, dg
+    none,
+    thr, # Thresholding
+    od, # One-directional error propagation
+    fs, # Floyd-Steinberg
+    ffs, # False Floyd-Steinberg
+    fsps, # Floyd-Steinberg with error seeded by blue-noise
+    jjn, # Jarvice, Judice, and Ninke
+    st, # Stucki
+    bu, # Burkes
+    si, # Sierra
+    si2, # Two-row Sierra
+    sil, # Sierra Lite
+    atk, # Atkinson
+    ods, fss, ffss, jjns, sts, bus, sis, si2s, sils, atks, # Same as above, but in a serpentine pattern
+    ri, # Riersma
+    app, # Dizzy dither (by Liam Appelbe)
+    appg, # Dizzy dither, but spreads error differently based on how much error there is
+    oapp, # Dizzy dither, but instead of using random order uses bayer matrix order
+    oappg, # Combination of the above
+    appi, appip, # Uses a random pattern but which is parallelizeable, last one tries to minimize number of pixels processed without error
+    bn, # Blue noise
+    bn_edge, # Blue noise dithering with manually applied edge detection filter
+    bns, # Blue noise, small pattern
+    bnp, # Blue noise, modified to create perfect half-gray pattern
+    bnp2, # Same, different approach,
+    wn, # White noise
+    by1, by2, by3, by4, # Bayer Matrix, 2/4/8/16 pixels big
+    ad1, ad2, ad3, ad4, # A dither, four different modes
+    dg, # Attempt at graphics card error diffusion algorithm
+    bne, bnse, bnpe, bnp2e, wse, by1e, by2e, by3e, by4e, ad1e, ad2e, ad3e, ad4e # Same as above, but with simple edge-detection added
 
 proc dither(png: PngResult[seq[uint8]], algorithm: Algorithm, colours = 2) =
   if colours < 2: return
@@ -23,7 +52,7 @@ proc dither(png: PngResult[seq[uint8]], algorithm: Algorithm, colours = 2) =
       else: step * (s.float + 0.5)
   case algorithm:
   of none: return
-  of od..atk:
+  of od..atks:
     var errors = newSeqWith(png.height, newSeq[float](png.width))
     if algorithm == fsps:
       var patres = loadPng(seq[uint8], "pattern_bn.png", LCT_GREY, 8)
@@ -40,97 +69,187 @@ proc dither(png: PngResult[seq[uint8]], algorithm: Algorithm, colours = 2) =
 
     for y in 0..<png.height:
       for x in 0..<png.width:
-        let
-          colour = png.data[y*png.width + x].float + errors[y][x]
-          newColour = quantize(colour)
-          error = colour - newColour
+        let (x, colour, newColour, error, edge1, edge2, dir) =
+          if algorithm in od..atk:
+            let
+              colour = png.data[y*png.width + x].float + errors[y][x]
+              newColour = quantize(colour)
+              error = colour - newColour
+            (x, colour, newColour, error, 1, png.width, 1)
+          else:
+            let
+              x = if y mod 2 == 0: x else: png.width - 1 - x
+              colour = png.data[y*png.width + x].float + errors[y][x]
+              newColour = quantize(colour)
+              error = colour - newColour
+            if y mod 2 == 0:
+              (x, colour, newColour, error, 1, png.width, 1)
+            else:
+              (x, colour, newColour, error, png.width, 1, -1)
           #error = png.data[y*png.width + x].float
-        #  if colour > 127:
-        #    255.0
-        #  else:
-        #    0.0
+          #newColour =
+          #  if colour > 127:
+          #    255.0
+          #  else:
+          #    0.0
+          #error = colour - newColour
         case algorithm:
-        of od:
+        of od, ods:
           # Simple 1D error dissipation
-          if x != png.width - 1:
-            errors[y][x+1] = error
-        of fs, fsps:
-          # Floyd-Steinberg
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] = error
+        of fs, fsps, fss:
+          # Floyd-Steinberg, serpentine pattern
           let errorStep = error / 16
-          if x != png.width - 1:
-            errors[y][x+1] += 7 * errorStep
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 7 * errorStep
             if y != png.height - 1:
-              errors[y+1][x+1] += errorStep
+              errors[y+1][x + 1*dir] += errorStep
           if y != png.height - 1:
             errors[y+1][x] += 5 * errorStep
-            if x != 0:
-              errors[y+1][x-1] += 3 * errorStep
-        of fss:
-          # Floyd-Steinberg, serpentine pattern
-          let
-            x = if y mod 2 == 1: x else: png.width - 1 - x
-            colour = png.data[y*png.width + x].float + errors[y][x]
-            newColour = quantize(colour)
-            error = colour - newColour
-          let errorStep = error / 16
-          if y mod 2 == 0:
-            if x != png.width - 1:
-              errors[y][x+1] += 7 * errorStep
-              if y != png.height - 1:
-                errors[y+1][x+1] += errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += 3 * errorStep
+        of ffs, ffss:
+          let errorStep = error / 8
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 3 * errorStep
             if y != png.height - 1:
-              errors[y+1][x] += 5 * errorStep
-              if x != 0:
-                errors[y+1][x-1] += 3 * errorStep
-          else:
-            if x != 0:
-              errors[y][x-1] += 7 * errorStep
-              if y != png.height - 1:
-                errors[y+1][x-1] += errorStep
-            if y != png.height - 1:
-              errors[y+1][x] += 5 * errorStep
-              if x != png.width - 1:
-                errors[y+1][x+1] += 3 * errorStep
-        of jjn:
+              errors[y+1][x + 1*dir] += 2 * errorStep
+          if y != png.height - 1:
+            errors[y+1][x] += 3 * errorStep
+        of jjn, jjns:
           # Jarvis, Judice, and Ninke
           let errorStep = error / 48
-          if x != png.width - 1:
-            errors[y][x+1] += 7 * errorStep
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 7 * errorStep
             if y != png.height - 1:
-              errors[y+1][x+1] += 5 * errorStep
+              errors[y+1][x + 1*dir] += 5 * errorStep
             if y < png.height - 2:
-              errors[y+2][x+1] += 3 * errorStep
-          if x < png.width - 2:
-            errors[y][x+2] += 5 * errorStep
+              errors[y+2][x + 1*dir] += 3 * errorStep
+          if x < edge2 - 2:
+            errors[y][x + 2*dir] += 5 * errorStep
             if y != png.height - 1:
-              errors[y+1][x+2] += 3 * errorStep
+              errors[y+1][x + 2*dir] += 3 * errorStep
             if y < png.height - 2:
-              errors[y+2][x+2] += errorStep
+              errors[y+2][x + 2*dir] += errorStep
           if y != png.height - 1:
             errors[y+1][x] += 7 * errorStep
-            if x != 0:
-              errors[y+1][x-1] += 5 * errorStep
-            if x > 1:
-              errors[y+1][x-2] += 3 * errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += 5 * errorStep
+            if x > edge1:
+              errors[y+1][x - 2*dir] += 3 * errorStep
           if y < png.height - 2:
             errors[y+2][x] += 5 * errorStep
-            if x != 0:
-              errors[y+2][x-1] += 3 * errorStep
-            if x > 1:
-              errors[y+2][x-2] += 1 * errorStep
-        of atk:
-          # Atkinson
-          let errorStep = error / 8
-          if x != png.width - 1:
-            errors[y][x+1] += errorStep
+            if x != edge1 - 1:
+              errors[y+2][x - 1*dir] += 3 * errorStep
+            if x > edge1:
+              errors[y+2][x - 2*dir] += 1 * errorStep
+        of st, sts:
+          # Stucki
+          let errorStep = error / 42
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 8 * errorStep
             if y != png.height - 1:
-              errors[y+1][x+1] += errorStep
-          if x < png.width - 2:
-            errors[y][x+2] += errorStep
+              errors[y+1][x + 1*dir] += 4 * errorStep
+            if y < png.height - 2:
+              errors[y+2][x + 1*dir] += 2 * errorStep
+          if x < edge2 - 2:
+            errors[y][x + 2*dir] += 4 * errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 2*dir] += 2 * errorStep
+            if y < png.height - 2:
+              errors[y+2][x + 2*dir] += errorStep
+          if y != png.height - 1:
+            errors[y+1][x] += 8 * errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += 4 * errorStep
+            if x > edge1:
+              errors[y+1][x - 2*dir] += 2 * errorStep
+          if y < png.height - 2:
+            errors[y+2][x] += 4 * errorStep
+            if x != edge1 - 1:
+              errors[y+2][x - 1*dir] += 2 * errorStep
+            if x > edge1:
+              errors[y+2][x - 2*dir] += 1 * errorStep
+        of bu, bus:
+          # Burkes
+          let errorStep = error / 32
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 8 * errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 1*dir] += 4 * errorStep
+          if x < edge2 - 2:
+            errors[y][x + 2*dir] += 4 * errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 2*dir] += 2 * errorStep
+          if y != png.height - 1:
+            errors[y+1][x] += 8 * errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += 4 * errorStep
+            if x > edge1:
+              errors[y+1][x - 2*dir] += 2 * errorStep
+        of si, sis:
+          # Sierra
+          let errorStep = error / 32
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 5 * errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 1*dir] += 4 * errorStep
+            if y < png.height - 2:
+              errors[y+2][x + 1*dir] += 2 * errorStep
+          if x < edge2 - 2:
+            errors[y][x + 2*dir] += 3 * errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 2*dir] += 2 * errorStep
+          if y != png.height - 1:
+            errors[y+1][x] += 5 * errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += 4 * errorStep
+            if x > edge1:
+              errors[y+1][x - 2*dir] += 2 * errorStep
+          if y < png.height - 2:
+            errors[y+2][x] += 3 * errorStep
+            if x != edge1 - 1:
+              errors[y+2][x - 1*dir] += 2 * errorStep
+        of si2, si2s:
+          # Two-row Sierra
+          let errorStep = error / 16
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 4 * errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 1*dir] += 2 * errorStep
+          if x < edge2 - 2:
+            errors[y][x + 2*dir] += 3 * errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 2*dir] += errorStep
+          if y != png.height - 1:
+            errors[y+1][x] += 3 * errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += 2 * errorStep
+            if x > edge1:
+              errors[y+1][x - 2*dir] += errorStep
+        of sil, sils:
+          # Sierra Lite
+          let errorStep = error / 4
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += 2 * errorStep
           if y != png.height - 1:
             errors[y+1][x] += errorStep
-            if x != 0:
-              errors[y+1][x-1] += errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += errorStep
+        of atk, atks:
+          # Atkinson
+          let errorStep = error / 8
+          if x != edge2 - 1:
+            errors[y][x + 1*dir] += errorStep
+            if y != png.height - 1:
+              errors[y+1][x + 1*dir] += errorStep
+          if x < edge2 - 2:
+            errors[y][x + 2*dir] += errorStep
+          if y != png.height - 1:
+            errors[y+1][x] += errorStep
+            if x != edge1 - 1:
+              errors[y+1][x - 1*dir] += errorStep
           if y < png.height - 2:
             errors[y+2][x] += errorStep
         else: discard
@@ -454,6 +573,52 @@ proc dither(png: PngResult[seq[uint8]], algorithm: Algorithm, colours = 2) =
         #    255'u8
         png.data[y*png.width + x] = newColour
     echo getMonoTime() - start
+  of bne..ad4e:
+    var patres = loadPng(seq[uint8], "pattern_" & ($algorithm)[0..^2] & ".png", LCT_GREY, 8)
+    #if not patres.isOk and algorithm notin ad1e..ad4e:
+    #  stderr.writeLine "Unable to load pattern_" & ($algorithm)[0..^2] & ".png"
+    #  quit 1
+    let pattern =
+      if patres.isOk:
+        patres.value
+      elif algorithm in ad1e..ad4e:
+        default(PNGResult[seq[uint8]])
+      else:
+        stderr.writeLine "Unable to load pattern_" & ($algorithm)[0..^2] & ".png"
+        quit 1
+
+    var output = newSeq[uint8](png.data.len)
+
+    for y in 0..<png.height:
+      for x in 0..<png.width:
+        var samples: seq[float]
+        for xx in -1..1:
+          for yy in -1..1:
+            if x + xx >= 0 and x + xx < png.width and
+               y + yy >= 0 and y + yy < png.height:
+              samples.add png.data[(y + yy)*png.width + x + xx].float
+        var stats: RunningStat
+        stats.push samples
+        let
+          blend = min(samples.standardDeviation / 127, 1.0)
+          colour = png.data[y*png.width + x]
+          c = 0
+          mask = case algorithm:
+            of ad1e:
+              (((x xor y * 149) * 1234) and 511).float / 511.0
+            of ad2e:
+              ((((x + c * 17) xor y * 149) * 1234) and 511).float / 511.0
+            of ad3e:
+              (((x + y * 237) * 119) and 255).float / 255.0
+            of ad4e:
+              ((((x + c * 67) + y * 236) * 119) and 255).float / 255.0
+            else: pattern.data[(y mod pattern.height)*pattern.width + (x mod pattern.width)].float / 254.9
+          newMask = (mask - 0.5) * (1.0 - blend)
+          newColour = quantize(colour.float + (254.5 / (colours - 1).float) * newMask).uint8
+          #newMask = (mask - 0.5)
+          #newColour = quantize(clamp((colour.float - 128) * (1 + blend*4) + 128, 0, 255) + (254.5 / (colours - 1).float) * newMask).uint8
+        output[y*png.width + x] = newColour
+    png.data = output
   of dg:
     let
       blockSize = 7
@@ -552,7 +717,7 @@ proc dither(png: PngResult[seq[uint8]], algorithm: Algorithm, colours = 2) =
           if png.data[y*png.width + x] != 255:
             png.data[y*png.width + x] = 0
 
-  else:
+  of ad1..ad4, thr:
     for y in 0..<png.height:
       for x in 0..<png.width:
         var colour = png.data[y*png.width + x]
